@@ -35,3 +35,17 @@ class TrustPolicy:
             return self.mapping[source]
         prefix = source.split(":", 1)[0]
         return self.mapping.get(prefix, self.default)
+
+
+_TRUST_RANK: dict[TrustLevel, int] = {
+    TrustLevel.TRUSTED: 3,
+    TrustLevel.PARTIALLY_TRUSTED: 2,
+    TrustLevel.UNTRUSTED: 1,
+    TrustLevel.MALICIOUS: 0,
+    TrustLevel.QUARANTINED: 0,
+}
+
+
+def trust_at_least(level: TrustLevel, minimum: TrustLevel) -> bool:
+    """True if `level` is at least as trustworthy as `minimum`."""
+    return _TRUST_RANK[level] >= _TRUST_RANK[minimum]

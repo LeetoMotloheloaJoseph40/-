@@ -29,12 +29,16 @@ from eightgates.core.models import (
     TrustLevel,
     UserIdentity,
 )
-from eightgates.core.runtime import Approver, Planner, RunResult, ToolOutcome
+from eightgates.core.runtime import Approver, DelegationResult, Planner, RunResult, ToolOutcome
+from eightgates.delegation.authority import DelegationAuthority
+from eightgates.delegation.grant import DelegationGrant
 from eightgates.gates.data import DataGate
+from eightgates.gates.delegation import DelegationGate
 from eightgates.gates.intent import IntentGate
 from eightgates.gates.risk import RiskGate
 from eightgates.gates.trust import TrustGate
 from eightgates.identity.registry import IdentityRegistry
+from eightgates.policy.delegation import DelegationPolicy
 from eightgates.policy.intent import IntentPolicy, IntentSpec
 from eightgates.policy.policy import Policy, PolicyEngine
 from eightgates.security.injection import PromptInjectionDetector
@@ -54,6 +58,11 @@ __all__ = [
     "DataClassification",
     "DataGate",
     "DecisionType",
+    "DelegationAuthority",
+    "DelegationGate",
+    "DelegationGrant",
+    "DelegationPolicy",
+    "DelegationResult",
     "GateDenied",
     "IdentityRegistry",
     "IntentGate",
@@ -86,4 +95,4 @@ __all__ = [
     "secure_tool",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

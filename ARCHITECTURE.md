@@ -58,29 +58,35 @@ There is no user request or untrusted context on this path, so Intent
 and Trust do not apply to it — it is for calls your own application code
 chooses, not a model.
 
-## 2b. Component diagram — `run()` (model-driven, implemented in Stages 3–4)
+## 2b. Component diagram — `run()` (model-driven, implemented in Stages 3–5)
 
 ```text
-run(request, planner)
+run(request, planner, grant=None)
    │
    ├─ Gate 1 Identity    verify the acting identity           (deny → GateDenied)
+   ├─ Delegation         if acting under a grant: verify it   (forged/expired/revoked/stolen → GateDenied)
    ├─ Gate 2 Intent      classify the request                 (opt-in; unknown → deny, ambiguous → escalate)
    ├─ Gate 3 Trust       screen request + supplied context     (quarantine known injections; record taint)
    │
    └─ loop (≤ max_steps)
         planner.plan(request, accepted_context)   ← untrusted proposer
         for each proposed call:
-           Gate 1 Identity → Gate 2 Intent scope → Gate 3 Trust taint rule
-              → Gate 5 Tool (→ Gate 4 Permission)
+           Gate 1 Identity → Gate 2 Intent scope
+           ── hard denials (an approval can NEVER override these) ──────────────────────
+              → Gate 5 Tool (→ Gate 4 Permission)      the agent's own policy
+              → Delegation scope (if under a grant)    the tool's permission must be in the grant
               → Gate 6 Data   (egress DLP: block secret-shaped arguments; classification ceiling)
-              → Gate 7 Risk   (score from declared metadata + taint; HIGH/CRITICAL → hold)
-              → [ if held: Approver.decide(ApprovalRequest) — default denies, fails closed ]
+           ── holds ───────────────────────────────────────────────────────────────────
+              → Gate 3 Trust taint rule  (run touched untrusted content + external effect)
+              → Gate 7 Risk   (score from declared metadata + taint; HIGH/CRITICAL)
+           ── approvals, last, only for an otherwise-allowed call ─────────────────────
+              → Approver.decide(ApprovalRequest) per hold — default denies, fails closed
               → execute
            tool result → Gate 6 Data (redact secrets) → Gate 3 Trust (quarantine injections)
                        → accepted context / quarantine (quarantine never clears taint)
 
  Gate 8 Audit records every decision above, from both paths plus every approval
- outcome, under one trace_id per run.
+ outcome, under one trace_id per run (a delegation chain shares one trace_id).
 ```
 
 The planner (which stands in for an LLM) is untrusted: its proposed tool
@@ -90,6 +96,13 @@ or held proposal does not raise — it is recorded in the returned
 `RunResult` and the run continues, so one bad proposal from the model
 doesn't crash the whole interaction.
 
+**Ordering is a security property.** Hard denials run before holds, and holds
+before approvals. An approval therefore can't bypass permission, delegated scope or
+secret-egress blocking, and a human is only ever asked about a call that is
+otherwise allowed. (A Stage 4 build had the Trust Gate's hold return straight to
+the approver, skipping every later gate; the ordering above fixes that and is
+covered by `tests/test_approval_ordering.py`.)
+
 A `REQUIRE_APPROVAL` decision — from Trust's taint rule or from Risk
 scoring a tool HIGH/CRITICAL — is taken to the configured `Approver`
 (`core/runtime.py`'s `Approver` protocol) and logged as its own
@@ -98,8 +111,34 @@ blanket authority for the agent. The default `Approver`,
 `DenyAllApprover`, always declines: an unconfigured or unreachable
 approver fails closed exactly like every other missing control here.
 
-Gates 6 and 7 (Data/Memory, Risk/Approval) are implemented as of Stage 4.
-Delegation, MCP and framework adapters (Stage 5) are not.
+## 2c. Delegation (Stage 5) — agent-to-agent authority
+
+```text
+orchestrator.delegate(researcher, task, planner, permissions=[...], parent_grant=None)
+   │
+   ├─ Delegation issue checks (all fail closed):
+   │     delegator has a DelegationPolicy; delegate is on its explicit allow-list
+   │     delegate is a REGISTERED identity (attributes match; no id takeover) with enough trust
+   │     delegator really holds parent_grant (re-delegation); no cycle in the chain
+   │     depth ≤ min(this policy's max_depth, the ROOT grant's max_depth)
+   │     every requested permission is held by the delegator AND inside parent_grant
+   │         → anything else is privilege escalation → DENY
+   │   → DelegationAuthority signs a DelegationGrant (HMAC): permissions, chain, lineage,
+   │     expiry (≤ parent's), origin trace id
+   │
+   └─ researcher.run(task, planner, grant=grant)
+         verify signature · presented by the agent it was issued to · not expired ·
+         not revoked (itself or any ancestor) — at start AND before every tool call
+         task text is labelled "agent:<delegator>" → UNTRUSTED → screened and taints the run
+         effective authority = delegate's own policy ∩ grant  (confused-deputy prevention)
+   → DelegationResult.output: delegate's output, redacted, labelled "agent:<delegate>" (UNTRUSTED)
+```
+
+Delegation is an extension of Gate 4 (Permission): it answers "may this agent act with
+*another agent's* authority?". It can only attenuate: there is deliberately no
+"allow privilege escalation" switch to turn on. Grants are bearer capabilities,
+so possessing a valid one is sufficient — they are bound to the delegate's id and
+expire quickly (default 15 minutes) to limit the damage of a leak.
 
 ## 3. Domain model separation
 
@@ -121,6 +160,10 @@ ApprovalRequest — ONE specific held action, scoped,
                   never blanket agent authority                      (core/models.py, approval/store.py)
 SecurityDecision— one gate's verdict                                   (core/decisions.py)
 AuditEvent      — durable record of a SecurityDecision                   (audit/events.py)
+DelegationPolicy— WHO an agent may delegate to, how deep    (policy/delegation.py)
+DelegationGrant — signed, scoped, expiring delegated authority  (delegation/grant.py)
+DelegationAuthority — signs/verifies grants, identity directory,
+                  revocation (the trust root)                      (delegation/authority.py)
 ```
 
 `SecurityDecision` is the only thing gates return; nothing else in the
@@ -152,6 +195,15 @@ what's explicitly out of scope today.
 | Unattended high-impact action | A HIGH/CRITICAL-risk, irreversible or externally-effectful tool call, from a model-driven run | Risk Gate scores the call | `REQUIRE_APPROVAL`; executes only if a configured `Approver` grants that specific `ApprovalRequest` |
 | Approval service down / unconfigured | No `Approver` was wired up, or it can't be reached | Any held action | `DenyAllApprover` (the default) always declines — fails closed, matching the spec's "approval service unavailable → do not execute" rule |
 | Blanket authority from one approval | A human approves one action; could that be read as approving everything? | N/A — by construction | Each `ApprovalRequest` is scoped to one action/resource/reason; approving it does not touch policy or any other request |
+| Approval used to bypass a control | An approver approves a held call that policy, delegation or Data Gate would have refused | Any held call | Hard denials run before holds and approvals; approvals are requested last and only for otherwise-allowed calls |
+| Confused deputy | A low-privilege agent uses a more privileged agent to do what it couldn't | `delegate()` to an agent whose own policy is broader | Delegate's effective authority = its own policy ∩ the grant; out-of-grant tool calls DENY at the delegation gate |
+| Delegation privilege escalation | Delegator tries to hand over permissions it doesn't hold (or that its own grant doesn't include) | `delegate()` / re-delegation | Delegation Gate checks every permission against the delegator's policy and parent grant → DENY |
+| Forged or widened grant | A delegate edits or fabricates a grant | `run(grant=...)` | HMAC signature verification fails → GateDenied; a failed grant never gets to choose the audit trace |
+| Stolen / replayed grant | Another agent presents a grant issued to someone else | `run(grant=...)` | Grant is bound to its delegate id → DENY |
+| Lingering authority | Delegated authority outlives its purpose | Expired or revoked grant, mid-run included | Checked at run start and before every call; revoking a grant kills all grants derived from it; children never outlive parents |
+| Delegation sprawl | Unbounded or circular chains of delegation | Re-delegation | Depth capped by the root policy and inherited; cycles refused; explicit allow-list, no wildcards |
+| Agent-to-agent injection | A delegate (or delegator) smuggles instructions through task text or output | Task text / delegate output | Both are labelled `agent:<id>` → UNTRUSTED: injection-screened, taint the run, redacted by the Data Gate first |
+| Agent id takeover | A second agent registers under an existing agent's id | `DelegationAuthority.register` | Re-registering an id with a different identity raises |
 
 ## 5. Roadmap (stages, from the original spec)
 
@@ -167,8 +219,8 @@ what's explicitly out of scope today.
   (deterministic scoring), and a real human-approval flow (`Approver`
   protocol, `ApprovalStore`, fail-closed `DenyAllApprover` default).
   `secure_memory` (durable, cross-run memory) is not built — see §6.
-- **Stage 5 — Ecosystem**: multi-agent delegation, MCP integration,
-  LangGraph/CrewAI/other framework adapters.
+- **Stage 5 — Ecosystem** — Partly implemented: multi-agent delegation (§2c). Not yet built:
+  MCP integration and LangGraph/CrewAI/other framework adapters.
 - **Stage 6 — Security testing**: adversarial test library, red-team
   mode (`8gates redteam`), regression suite.
 - **Stage 7 — Developer platform**: real CLI (`init`, `validate`,
@@ -214,7 +266,7 @@ what's explicitly out of scope today.
 - **Trusted sources are not scanned.** Content labelled `"user"` or `"system"`
   skips injection and secret screening by design; mislabelling untrusted
   content as trusted defeats both the Trust Gate and the Data Gate.
-- **`call_tool()` bypasses Intent, Trust, Data and Risk** by design — it has no
+- **`call_tool()` bypasses Intent, Trust, Data, Risk and Delegation** by design — it has no
   user request or untrusted context to evaluate, and is meant for calls your
   own application code chooses, not a model.
 - **Tool arguments are not validated by the framework.** Planner-supplied
@@ -222,8 +274,13 @@ what's explicitly out of scope today.
 - `IdentityRegistry`/`PolicyEngine`/`ToolRegistry`/`ApprovalStore` are
   in-memory only; no persistence, no encryption, no distributed deployment
   story yet.
-- No `secure_memory` (durable, cross-run memory), no multi-agent delegation, no
-  MCP support, no framework adapters yet.
+- **Delegation limits.** Grants are bearer capabilities within one process: there is
+  no key rotation, no persistence of revocations, and no distribution across processes
+  or machines. Anyone holding the `DelegationAuthority` object can mint grants. What a
+  delegate does *inside* the granted permissions is governed only by the other gates.
+  The delegate's trust level comes from its registration, which your application sets.
+- No `secure_memory` (durable, cross-run memory), no MCP support, no framework
+  adapters yet.
 - The audit log is in-memory and not tamper-evident.
 - The CLI is a placeholder that only prints what's implemented.
 

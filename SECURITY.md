@@ -40,6 +40,22 @@ production as-is.
   becomes its own `ApprovalRequest` (agent, action, resource, reason, risk); granting
   one does not approve anything else, and every approval outcome is itself an audit
   event.
+- **An approval can never override a denial.** Permission, delegated scope and secret
+  egress are checked before any approval is requested, and humans are only asked about
+  calls that are otherwise allowed.
+- **Delegation only attenuates authority.** A delegator can't hand over a permission it
+  doesn't hold (or that its own grant doesn't contain), delegation chains can't exceed the
+  root's depth cap or loop, and the delegate must be an explicitly allowed, registered,
+  sufficiently trusted identity.
+- **A delegate is bounded by the intersection of its own policy and its grant.** A more
+  privileged agent can't be used as a confused deputy by a less privileged one.
+- **Grants are unforgeable and bound.** Signed (HMAC); widened, minted, cross-authority or
+  stolen grants are refused; grants expire, can be revoked (with everything derived from
+  them), and are re-verified before every tool call. A grant that fails verification is
+  never allowed to choose which audit trace its events land in.
+- **Agent-to-agent content is untrusted.** A delegated task and a delegate's output are
+  labelled `agent:<id>`, injection-screened, taint the run, and are redacted by the Data
+  Gate before crossing the boundary.
 - **Complete audit trail.** Every gate decision, allowed or not, is recorded under one
   `trace_id` per run — including approval outcomes.
 
@@ -66,6 +82,12 @@ production as-is.
 - **Tool arguments are not validated by the framework.** Planner-supplied arguments go
   to your tool function as-is; validate them inside the tool.
 - **No `secure_memory`** (durable, cross-run memory) and no memory-poisoning defenses.
+- **Delegation grants are in-process bearer capabilities.** No key rotation, no durable
+  revocation list, no cross-process or cross-machine distribution. Whoever holds the
+  `DelegationAuthority` object can mint grants — protect it like a signing key. A delegate
+  is only constrained by the *permissions* in a grant, not by what it does with them.
+- **An agent's trust level is whatever its registration says.** Registration is done by
+  your application; the framework does not verify an agent's claims about itself.
 - **No protection from a compromised policy/identity/approval store.** These are
   plain in-memory objects; whoever can call `.register()`/`.add()` can grant or
   fabricate anything.

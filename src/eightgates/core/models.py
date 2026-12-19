@@ -96,7 +96,6 @@ class AgentIdentity(BaseModel):
     organization: str | None = None
     environment: str = "production"
     trust_level: TrustLevel = TrustLevel.PARTIALLY_TRUSTED
-    max_delegation_depth: int = 0
 
 
 class SecurityContext(BaseModel):

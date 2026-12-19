@@ -40,6 +40,7 @@ from eightgates.core.models import (
     AgentIdentity,
     ApprovalRequest,
     ContextItem,
+    DataClassification,
     RiskAssessment,
     RiskLevel,
     SecurityContext,
@@ -47,16 +48,20 @@ from eightgates.core.models import (
     TrustLevel,
     UserIdentity,
 )
-from eightgates.core.runtime import Approver, Planner, RunResult, ToolOutcome
+from eightgates.core.runtime import Approver, DelegationResult, Planner, RunResult, ToolOutcome
+from eightgates.delegation.authority import DelegationAuthority
+from eightgates.delegation.grant import DelegationGrant
 from eightgates.gates.audit import AuditGate
 from eightgates.gates.data import DataGate
+from eightgates.gates.delegation import DelegationGate
 from eightgates.gates.identity import IdentityGate
 from eightgates.gates.intent import IntentGate
 from eightgates.gates.permission import PermissionGate
 from eightgates.gates.risk import RiskGate
 from eightgates.gates.tool import ToolGate
-from eightgates.gates.trust import TrustGate
+from eightgates.gates.trust import ScreenResult, TrustGate
 from eightgates.identity.registry import IdentityRegistry
+from eightgates.policy.delegation import DelegationPolicy
 from eightgates.policy.intent import IntentPolicy
 from eightgates.policy.policy import Policy, PolicyEngine
 from eightgates.testing.approvers import DenyAllApprover
@@ -85,6 +90,8 @@ class SecureAgent:
         data_gate: DataGate | None = None,
         risk_gate: RiskGate | None = None,
         approver: Approver | None = None,
+        delegation_authority: DelegationAuthority | None = None,
+        delegation_policy: DelegationPolicy | None = None,
     ):
         self.name = name
         self.identity = identity
@@ -116,6 +123,17 @@ class SecureAgent:
         self._risk_gate = risk_gate or RiskGate()
         # Fail closed: an unconfigured approver denies, exactly like an unavailable one.
         self.approver: Approver = approver or DenyAllApprover()
+        # Delegation: the authority is the shared trust root (signing + identity directory).
+        # A delegation policy without an authority is a misconfiguration; fail loudly.
+        if delegation_policy is not None and delegation_authority is None:
+            raise ValueError("delegation_policy requires a delegation_authority.")
+        self._delegation_gate: DelegationGate | None = None
+        if delegation_authority is not None:
+            delegation_authority.register(identity)
+            self._delegation_gate = DelegationGate(
+                delegation_authority,
+                delegation_policy.model_copy(deep=True) if delegation_policy else None,
+            )
 
     # ------------------------------------------------------------------ helpers
 
@@ -171,8 +189,18 @@ class SecureAgent:
         request: str | None,
         items: Sequence[ContextItem],
         arguments: dict,
+        grant: DelegationGrant | None = None,
+        tainted: Sequence[str] = (),
     ) -> SecurityDecision:
-        """Run the full per-call gate chain. Returns the final ALLOW/DENY(/etc) decision."""
+        """
+        Run the full per-call gate chain and return the final decision.
+
+        Order matters. (1) Hard denials -- permission, delegated scope, secret egress -- come
+        first and can NEVER be overridden by an approval. (2) Only then are 'holds' collected
+        (Trust's tainted-run rule, Risk's score). (3) Approvals are requested last, and only
+        for a call that is otherwise allowed, so nobody is asked to approve something that
+        policy forbids and an approval can never bypass a gate that runs before it.
+        """
         call_ctx = context.model_copy(update={"action": f"tool.{tool_name}", "resource": tool_name})
 
         d = self._check(self._identity_gate.evaluate(call_ctx))
@@ -185,34 +213,83 @@ class SecureAgent:
                 return d
 
         tool = self._tool_registry.get(tool_name)
-        tainted = any(i.trust == TrustLevel.UNTRUSTED for i in items)
 
-        if items and tool is not None:
-            d = self._check(self._trust_gate.evaluate(call_ctx, items=list(items), tool=tool))
-            if d.decision == DecisionType.REQUIRE_APPROVAL:
-                return self._resolve_approval(call_ctx, d)
-            if not d.is_allowed:
-                return d
-
+        # 1. Hard denials.
         d = self._check(
             self._tool_gate.evaluate(call_ctx, tool_name=tool_name, policy_name=self.policy.name)
         )
         if not d.is_allowed:
             return d
-
         assert tool is not None  # ToolGate already confirmed this
+
+        if grant is not None:
+            # Acting under another agent's authority: effective authority is the INTERSECTION
+            # of this agent's own policy (checked above) and the grant (checked here).
+            if self._delegation_gate is None:
+                return self._check(self._no_delegation_decision(call_ctx))
+            d = self._check(self._delegation_gate.verify(call_ctx, grant))
+            if not d.is_allowed:
+                return d
+            d = self._check(self._delegation_gate.check_scope(call_ctx, grant, tool))
+            if not d.is_allowed:
+                return d
+
         d = self._check(self._data_gate.evaluate(call_ctx, tool=tool, arguments=arguments))
         if not d.is_allowed:
             return d
 
+        # 2. Holds. Taint is sticky: it includes sources that were quarantined and removed from
+        #    the context, because quarantining a payload does not make the run trustworthy again.
+        taint_sources = sorted(
+            set(tainted) | {i.source for i in items if i.trust == TrustLevel.UNTRUSTED}
+        )
+        holds: list[SecurityDecision] = []
+        if items or taint_sources:
+            d = self._check(
+                self._trust_gate.evaluate(
+                    call_ctx, items=list(items), tool=tool, tainted_sources=taint_sources
+                )
+            )
+            if d.decision == DecisionType.REQUIRE_APPROVAL:
+                holds.append(d)
+            elif not d.is_allowed:
+                return d
+
         d = self._check(
             self._risk_gate.evaluate(
-                call_ctx, tool=tool, data_classification=tool.capability.data_sensitivity, tainted=tainted
+                call_ctx,
+                tool=tool,
+                data_classification=tool.capability.data_sensitivity,
+                tainted=bool(taint_sources),
             )
         )
         if d.decision == DecisionType.REQUIRE_APPROVAL:
-            return self._resolve_approval(call_ctx, d)
-        return d
+            holds.append(d)
+        elif not d.is_allowed:
+            return d
+
+        # 3. Approvals, last.
+        final = d
+        for held in holds:
+            final = self._resolve_approval(call_ctx, held)
+            if not final.is_allowed:
+                return final
+        return final
+
+    @staticmethod
+    def _note_taint(screened: ScreenResult, tainted: set[str]) -> None:
+        """Record sources of untrusted content. Rejected items count: quarantine is not amnesty."""
+        tainted.update(i.source for i in screened.accepted if i.trust == TrustLevel.UNTRUSTED)
+        tainted.update(a.item.source for a in screened.rejected)
+
+    @staticmethod
+    def _no_delegation_decision(context: SecurityContext) -> SecurityDecision:
+        return SecurityDecision(
+            trace_id=context.trace_id, gate="delegation", agent_id=context.agent.id,
+            action=context.action, resource=context.resource, decision=DecisionType.DENY,
+            reason="No delegation authority configured; delegated authority cannot be verified.",
+            risk_level=RiskLevel.HIGH,
+        )
 
     def _execute(self, context: SecurityContext, tool: Tool, kwargs: dict) -> object:
         result = tool(**kwargs)
@@ -250,6 +327,7 @@ class SecureAgent:
         *,
         context_items: Sequence[ContextItem] = (),
         max_steps: int = 5,
+        grant: DelegationGrant | None = None,
     ) -> RunResult:
         """
         Execute a model-driven request under all implemented gates.
@@ -264,18 +342,32 @@ class SecureAgent:
         if not d.is_allowed:
             raise GateDenied(d)
 
+        if grant is not None:
+            if self._delegation_gate is None:
+                raise GateDenied(self._check(self._no_delegation_decision(context)))
+            d = self._check(self._delegation_gate.verify(context, grant))
+            if not d.is_allowed:
+                raise GateDenied(d)
+            # Only AFTER verification do we adopt the grant's trace id, so a forged grant
+            # can't inject events into someone else's trace.
+            context = context.model_copy(update={"trace_id": grant.origin_trace_id})
+
         if self._intent_gate is not None:
             d = self._check(self._intent_gate.evaluate(context, request=request))
             if not d.is_allowed:
                 raise GateDenied(d)
 
         result = RunResult(trace_id=context.trace_id)
+        # A task handed over by another agent is untrusted content, not a user instruction.
+        request_source = f"agent:{grant.delegator}" if grant is not None else "user"
 
         screened = self._trust_gate.screen(
-            context, [ContextItem(content=request, source="user"), *context_items]
+            context, [ContextItem(content=request, source=request_source), *context_items]
         )
         self._check(screened.decision)
         accepted: list[ContextItem] = list(screened.accepted)
+        tainted: set[str] = set()
+        self._note_taint(screened, tainted)
         result.quarantined_sources.extend(a.item.source for a in screened.rejected)
 
         for _ in range(max_steps):
@@ -285,8 +377,69 @@ class SecureAgent:
                 result.completed = True
                 break
             for call in calls:
-                self._handle_call(context, call, request, accepted, result)
+                self._handle_call(context, call, request, accepted, result, tainted, grant)
         return result
+
+    def delegate(
+        self,
+        to: SecureAgent,
+        request: str,
+        planner: Planner,
+        permissions: Sequence[str],
+        user: UserIdentity | None = None,
+        *,
+        parent_grant: DelegationGrant | None = None,
+        context_items: Sequence[ContextItem] = (),
+        max_steps: int = 5,
+    ) -> DelegationResult:
+        """
+        Hand work to another agent under an explicit, attenuated grant.
+
+        Raises GateDenied if this agent may not delegate these permissions to `to`
+        (no policy, delegate not allowed/known/trusted, depth or cycle violation, or
+        privilege escalation). Otherwise the delegate runs under the full gate chain,
+        bounded by BOTH its own policy and the grant. Pass `parent_grant` to
+        re-delegate authority this agent itself received.
+        """
+        if self._delegation_gate is None:
+            context = SecurityContext(agent=self.identity, user=user, action="agent.delegate",
+                                      resource=to.identity.id)
+            raise GateDenied(self._check(self._no_delegation_decision(context)))
+
+        context = SecurityContext(
+            agent=self.identity, user=user, action="agent.delegate", resource=to.identity.id
+        )
+        d = self._check(self._identity_gate.evaluate(context))
+        if not d.is_allowed:
+            raise GateDenied(d)
+
+        if parent_grant is not None:
+            d = self._check(self._delegation_gate.verify(context, parent_grant))
+            if not d.is_allowed:
+                raise GateDenied(d)
+            context = context.model_copy(update={"trace_id": parent_grant.origin_trace_id})
+
+        decision, grant = self._delegation_gate.issue(
+            context,
+            delegate=to.identity,
+            permissions=permissions,
+            delegator_policy=self.policy,
+            parent=parent_grant,
+        )
+        self._check(decision)
+        if grant is None:
+            raise GateDenied(decision)
+
+        run = to.run(
+            request, planner, user, context_items=context_items, max_steps=max_steps, grant=grant
+        )
+
+        # What flows back to the delegator is another agent's output: redact it with the
+        # delegate's Data Gate and label it as an (untrusted) agent source.
+        text = "; ".join(f"{o.call.tool_name} -> {o.result}" for o in run.executed) or "(no tool results)"
+        redaction = to._data_gate.screen_result(text, DataClassification.INTERNAL)
+        output = ContextItem(content=redaction.text, source=f"agent:{to.identity.id}")
+        return DelegationResult(grant=grant, run=run, output=output)
 
     def _handle_call(
         self,
@@ -295,9 +448,12 @@ class SecureAgent:
         request: str,
         accepted: list[ContextItem],
         result: RunResult,
+        tainted: set[str],
+        grant: DelegationGrant | None = None,
     ) -> None:
         decision = self._authorize(
-            context, call.tool_name, request=request, items=accepted, arguments=dict(call.arguments)
+            context, call.tool_name, request=request, items=accepted,
+            arguments=dict(call.arguments), grant=grant, tainted=sorted(tainted),
         )
         tool = self._tool_registry.get(call.tool_name)
 
@@ -325,7 +481,7 @@ class SecureAgent:
             return
 
         result.outcomes.append(ToolOutcome(call, executed=True, decision=decision, result=output))
-        self._absorb_tool_result(context, tool, output, accepted, result)
+        self._absorb_tool_result(context, tool, output, accepted, result, tainted)
 
     def _absorb_tool_result(
         self,
@@ -334,6 +490,7 @@ class SecureAgent:
         output: object,
         accepted: list[ContextItem],
         result: RunResult,
+        tainted: set[str],
     ) -> None:
         """Screen a tool's output for secrets (Data Gate) then injections (Trust Gate) before it re-enters context."""
         result_ctx = context.model_copy(
@@ -361,4 +518,5 @@ class SecureAgent:
         screened = self._trust_gate.screen(result_ctx, [item])
         self._check(screened.decision)
         accepted.extend(screened.accepted)
+        self._note_taint(screened, tainted)
         result.quarantined_sources.extend(a.item.source for a in screened.rejected)

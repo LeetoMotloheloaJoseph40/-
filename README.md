@@ -10,11 +10,12 @@ An AI agent should not be trusted merely because it is an AI agent. Every
 meaningful operation must pass through appropriate security gates before
 it is allowed to execute.
 
-> **Status: early (v0.3).** Stages 1–4 are implemented and tested: domain
-> models; all eight gates (Identity, Intent, Trust, Permission, Tool, Data,
-> Risk, Audit); and a model-agnostic `SecureAgent.run()` with
-> prompt-injection defense, secret redaction, risk scoring, and a real
-> (fail-closed) human-approval flow. Multi-agent delegation, MCP
+> **Status: early (v0.4).** Stages 1–4 and the delegation part of Stage 5 are
+> implemented and tested: domain models; all eight gates (Identity, Intent,
+> Trust, Permission, Tool, Data, Risk, Audit); a model-agnostic
+> `SecureAgent.run()` with prompt-injection defense, secret redaction, risk
+> scoring and a real (fail-closed) human-approval flow; and multi-agent
+> delegation with signed, attenuating, expiring, revocable grants. MCP
 > integration, external framework adapters, red-team testing, and the CLI
 > are planned — see [ARCHITECTURE.md](ARCHITECTURE.md) for the roadmap and
 > [SECURITY.md](SECURITY.md) for exactly what is and isn't guaranteed.
@@ -94,14 +95,18 @@ Every run goes through:
 
 ```text
 Identity → Intent → Trust(request + supplied context)
-  → loop: planner proposes → Identity → Intent scope → Trust taint rule
-           → Tool (→ Permission) → Data (egress DLP + classification) → Risk (score)
-           → [Approval if REQUIRE_APPROVAL] → execute
+  → loop: planner proposes → Identity → Intent scope
+           → Tool (→ Permission) → [Delegation scope] → Data (egress DLP + classification)
+           → holds: Trust taint rule + Risk score
+           → Approval (only for an otherwise-allowed call) → execute
            → tool result → Data (redact secrets) → Trust (quarantine injections) → back into context
 ```
 
 A `REQUIRE_APPROVAL` decision — from Trust's taint rule or from Risk scoring
-a tool as HIGH/CRITICAL — is taken to an `Approver`. The default,
+a tool as HIGH/CRITICAL — is taken to an `Approver`. Approvals are requested
+last, and only for a call that policy, delegated scope and secret-egress
+checks have already allowed: an approval can never override a denial, and
+nobody is asked to approve something that is forbidden anyway. The default,
 `DenyAllApprover`, always declines, so an unconfigured or unavailable
 approver fails closed exactly like every other missing control in this
 framework:
@@ -129,6 +134,38 @@ paraphrased version the pattern-based detector misses still cannot make
 the agent send the email, because a run that has processed untrusted
 content can't perform side-effecting actions without approval.
 
+## Delegating work between agents
+
+An agent can hand work to another agent, but **never more authority than it
+holds itself**. Delegation is a signed grant — scoped to specific
+permissions, expiring, revocable, and able only to *shrink* as it is
+re-delegated:
+
+```python
+from eightgates import DelegationAuthority, DelegationPolicy
+
+authority = DelegationAuthority()           # shared trust root: signs and verifies grants
+
+orchestrator = SecureAgent(
+    ..., delegation_authority=authority,
+    delegation_policy=DelegationPolicy(allowed_agents=["researcher"], max_depth=1),
+)
+researcher = SecureAgent(..., delegation_authority=authority)
+
+result = orchestrator.delegate(researcher, "fetch the results page", planner, ["web.fetch"])
+result.run       # the delegate's RunResult (same audit trace as the delegator)
+result.output    # the delegate's output, redacted and labelled "agent:researcher" (untrusted)
+```
+
+While acting under a grant, the delegate's effective authority is the
+**intersection** of its own policy and the grant. A researcher that is also
+allowed to move money still can't be used by a read-only orchestrator to move
+money (the confused-deputy problem). Forged, widened, stolen, expired and
+revoked grants are all refused; delegation cycles and over-deep chains are
+refused; and what comes back from another agent is treated as untrusted
+content, never as instructions. See
+[`examples/delegation_demo.py`](examples/delegation_demo.py).
+
 ## What's implemented right now
 
 | Gate | Status | Responsibility |
@@ -136,7 +173,7 @@ content can't perform side-effecting actions without approval.
 | 1. Identity | Implemented | Verifies the acting identity against a registry; fails closed on unknown/mismatched identities |
 | 2. Intent | Implemented (opt-in) | Classifies the user's request into configured intents; denies unrecognised requests, escalates ambiguous ones, denies tool calls outside the request's scope |
 | 3. Trust | Implemented | Labels content by source, quarantines known injection patterns, taints a run that touched untrusted content, and holds side-effecting tools until approved |
-| 4. Permission | Implemented | Declarative allow/deny policy, deny always wins; policy is snapshotted per agent |
+| 4. Permission | Implemented | Declarative allow/deny policy, deny always wins; policy is snapshotted per agent. Extended by a Delegation Gate for agent-to-agent authority (signed grants, intersection with the delegate's own policy) |
 | 5. Tool / Action | Implemented | Tools are security boundaries; checks registration + delegates to Permission |
 | 6. Data / Memory | Implemented | Blocks secret-shaped content in a side-effecting tool's arguments before the call; enforces a per-agent data-classification ceiling; redacts secrets out of tool output before it re-enters context |
 | 7. Risk / Approval | Implemented | Deterministic risk scoring from declared tool metadata + context; HIGH/CRITICAL requires approval via a pluggable `Approver`; fails closed (denies) with no approver configured |
@@ -159,18 +196,20 @@ request or untrusted context, so Intent and Trust do not apply to it.
 ├── examples/
 │   ├── customer_service_agent.py
 │   ├── injection_defense_demo.py
-│   └── human_approval_demo.py
+│   ├── human_approval_demo.py
+│   └── delegation_demo.py
 ├── src/eightgates/
 │   ├── core/        # domain models, decisions, exceptions, run types
 │   ├── identity/     # identity registry
-│   ├── policy/        # Policy, PolicyEngine, IntentPolicy
+│   ├── policy/        # Policy, PolicyEngine, IntentPolicy, DelegationPolicy
+│   ├── delegation/     # DelegationGrant, DelegationAuthority (signing, revocation)
 │   ├── security/        # prompt-injection detector, secret scanner, trust policy
 │   ├── tools/             # Tool, ToolCapability, @secure_tool, registry
 │   ├── approval/            # ApprovalStore
 │   ├── audit/                 # AuditEvent, AuditLogger
-│   ├── gates/                   # Identity, Intent, Trust, Permission, Tool, Data, Risk, Audit
+│   ├── gates/                   # Identity, Intent, Trust, Permission, Tool, Delegation, Data, Risk, Audit
 │   ├── testing/                   # scripted planners, deterministic approvers (red-team engine planned)
-│   ├── agent.py                    # SecureAgent: call_tool() and run()
+│   ├── agent.py                    # SecureAgent: call_tool(), run(), delegate()
 │   └── cli/                          # placeholder console script
 └── tests/
 ```
