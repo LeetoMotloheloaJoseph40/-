@@ -276,6 +276,15 @@ class SecureAgent:
                 return final
         return final
 
+    def register_tool(self, tool: Tool) -> None:
+        """
+        Add a tool after construction (e.g. one an MCP rediscovery just accepted).
+
+        Registration does not authorize anything: the agent's Policy must still allow the
+        tool's permission, and every call still passes the full gate chain.
+        """
+        self._tool_registry.register(tool)
+
     @staticmethod
     def _note_taint(screened: ScreenResult, tainted: set[str]) -> None:
         """Record sources of untrusted content. Rejected items count: quarantine is not amnesty."""

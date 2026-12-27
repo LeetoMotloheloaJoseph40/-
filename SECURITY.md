@@ -56,6 +56,12 @@ production as-is.
 - **Agent-to-agent content is untrusted.** A delegated task and a delegate's output are
   labelled `agent:<id>`, injection-screened, taint the run, and are redacted by the Data
   Gate before crossing the boundary.
+- **MCP servers are not believed.** Only allow-listed tools are exposed; a server's
+  annotations are ignored unless you mark it TRUSTED; unreviewed tools are treated as
+  external and irreversible (so they are held for approval); definitions are screened for
+  injection and pinned, and a changed definition disables the tool for every holder;
+  arguments are validated against the tool's schema before the server is called; results
+  that signal an error or ask for more input fail closed. See MCP_SECURITY.md.
 - **Complete audit trail.** Every gate decision, allowed or not, is recorded under one
   `trace_id` per run — including approval outcomes.
 
@@ -86,6 +92,10 @@ production as-is.
   revocation list, no cross-process or cross-machine distribution. Whoever holds the
   `DelegationAuthority` object can mint grants — protect it like a signing key. A delegate
   is only constrained by the *permissions* in a grant, not by what it does with them.
+- **MCP: a server that behaves badly without changing its definition is not detected,**
+  pinning is trust-on-first-use unless you load pins, only a subset of JSON Schema is
+  enforced, and MCP resources, prompts, sampling and elicitation are not gated.
+  Transport and OAuth security are your MCP client's job. See MCP_SECURITY.md.
 - **An agent's trust level is whatever its registration says.** Registration is done by
   your application; the framework does not verify an agent's claims about itself.
 - **No protection from a compromised policy/identity/approval store.** These are

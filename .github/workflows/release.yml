@@ -1,0 +1,52 @@
+name: Release
+
+# Push a tag like v0.5.0 to publish a GitHub release. The workflow re-runs every check,
+# confirms the tag matches the package version, builds the package, and uses the matching
+# section of CHANGELOG.md as the release notes. A tag containing a hyphen (v0.6.0-rc1) is
+# published as a pre-release.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]" build
+      - run: ruff check src tests examples
+      - run: mypy src
+      - run: pytest -q
+
+      - name: Tag must match the package version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG="$(python -c 'import eightgates; print(eightgates.__version__)')"
+          if [ "${VERSION%%-*}" != "$PKG" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $PKG"; exit 1
+          fi
+
+      - name: Build
+        run: python -m build
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v v="## ${VERSION%%-*}" '/^## /{p=(index($0,v)==1); next} p' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "No CHANGELOG.md section for ${VERSION%%-*}"; exit 1; fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FLAGS=""
+          case "$GITHUB_REF_NAME" in *-*) FLAGS="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md $FLAGS

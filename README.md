@@ -10,15 +10,14 @@ An AI agent should not be trusted merely because it is an AI agent. Every
 meaningful operation must pass through appropriate security gates before
 it is allowed to execute.
 
-> **Status: early (v0.4).** Stages 1–4 and the delegation part of Stage 5 are
-> implemented and tested: domain models; all eight gates (Identity, Intent,
-> Trust, Permission, Tool, Data, Risk, Audit); a model-agnostic
-> `SecureAgent.run()` with prompt-injection defense, secret redaction, risk
-> scoring and a real (fail-closed) human-approval flow; and multi-agent
-> delegation with signed, attenuating, expiring, revocable grants. MCP
-> integration, external framework adapters, red-team testing, and the CLI
-> are planned — see [ARCHITECTURE.md](ARCHITECTURE.md) for the roadmap and
-> [SECURITY.md](SECURITY.md) for exactly what is and isn't guaranteed.
+> **Status: early (v0.5).** Stages 1–4 and most of Stage 5 are implemented and tested:
+> domain models; all eight gates (Identity, Intent, Trust, Permission, Tool, Data,
+> Risk, Audit); a model-agnostic `SecureAgent.run()` with prompt-injection defense,
+> secret redaction, risk scoring and a real (fail-closed) human-approval flow;
+> multi-agent delegation with signed, attenuating, expiring, revocable grants; and
+> an MCP gateway. Framework adapters (LangGraph, CrewAI, …), red-team testing,
+> and the CLI are planned — see [ARCHITECTURE.md](ARCHITECTURE.md) for the roadmap
+> and [SECURITY.md](SECURITY.md) for exactly what is and isn't guaranteed.
 > Nothing below claims more than what's actually implemented.
 
 ## Install
@@ -166,6 +165,33 @@ refused; and what comes back from another agent is treated as untrusted
 content, never as instructions. See
 [`examples/delegation_demo.py`](examples/delegation_demo.py).
 
+## Using MCP tools
+
+MCP tools are third-party code the model can invoke, described by text the model reads.
+`McpGateway` puts them behind the same gates as everything else, and never takes a server's word
+for what a tool does:
+
+```python
+gateway = McpGateway()
+gateway.register_server(
+    McpServerConfig(id="wiki", tools={
+        "search": McpToolPolicy(risk=RiskLevel.LOW, external_effect=False, reversible=True),
+        "post_note": McpToolPolicy(),     # unreviewed: assumed external + irreversible
+    }),
+    my_mcp_client,                        # anything with list_tools() and call_tool()
+)
+report = gateway.discover()               # accepted / rejected (with reasons) / warnings
+agent = SecureAgent(..., tools=gateway.tools(), policy=Policy(name="p", allow=gateway.permissions()))
+```
+
+Only allow-listed tools are exposed (as `wiki__search`, permission `mcp.wiki.search`).
+Poisoned descriptions are rejected; a tool whose definition later changes is switched off, even
+for agents already holding it; arguments are validated against the tool's schema before the
+server is called; and unreviewed tools default to *irreversible and external*, so they are held
+for approval until you say otherwise. The server's own annotations are believed only if you mark
+the server `TRUSTED`. See [MCP_SECURITY.md](MCP_SECURITY.md) and
+[`examples/mcp_demo.py`](examples/mcp_demo.py).
+
 ## What's implemented right now
 
 | Gate | Status | Responsibility |
@@ -191,13 +217,16 @@ request or untrusted context, so Intent and Trust do not apply to it.
 ├── README.md
 ├── ARCHITECTURE.md
 ├── SECURITY.md
+├── MCP_SECURITY.md
+├── CHANGELOG.md
 ├── assets/
 │   └── logo.jpeg
 ├── examples/
 │   ├── customer_service_agent.py
 │   ├── injection_defense_demo.py
 │   ├── human_approval_demo.py
-│   └── delegation_demo.py
+│   ├── delegation_demo.py
+│   └── mcp_demo.py
 ├── src/eightgates/
 │   ├── core/        # domain models, decisions, exceptions, run types
 │   ├── identity/     # identity registry
@@ -205,10 +234,11 @@ request or untrusted context, so Intent and Trust do not apply to it.
 │   ├── delegation/     # DelegationGrant, DelegationAuthority (signing, revocation)
 │   ├── security/        # prompt-injection detector, secret scanner, trust policy
 │   ├── tools/             # Tool, ToolCapability, @secure_tool, registry
+│   ├── integrations/mcp/   # McpGateway: allow-list, poisoning screen, pinning, schema validation
 │   ├── approval/            # ApprovalStore
 │   ├── audit/                 # AuditEvent, AuditLogger
 │   ├── gates/                   # Identity, Intent, Trust, Permission, Tool, Delegation, Data, Risk, Audit
-│   ├── testing/                   # scripted planners, deterministic approvers (red-team engine planned)
+│   ├── testing/                   # scripted planners, approvers, FakeMcpServer (red-team engine planned)
 │   ├── agent.py                    # SecureAgent: call_tool(), run(), delegate()
 │   └── cli/                          # placeholder console script
 └── tests/

@@ -140,6 +140,27 @@ Delegation is an extension of Gate 4 (Permission): it answers "may this agent ac
 so possessing a valid one is sufficient — they are bound to the delegate's id and
 expire quickly (default 15 minutes) to limit the damage of a leak.
 
+## 2d. MCP (Stage 5) — third-party tools
+
+```text
+McpGateway.register_server(McpServerConfig, client)     trust level + explicit tool allow-list
+McpGateway.discover()
+   client.list_tools() ─ valid name? ─ on allow-list? ─ size ok? ─ poisoning screen over every
+   string the model could read ─ schema keywords enforceable? (strict only) ─ pin check
+   → McpToolPolicy ⊕ (annotations, only if the server is TRUSTED) ⊕ conservative defaults
+   → Tool("<server>__<tool>", permission "mcp.<server>.<tool>")  bound to a guarded wrapper
+at call time: the ordinary gate chain (§2b), then the wrapper:
+   still enabled (pin)? → validate arguments against inputSchema → client.call_tool
+   → normalize result: isError / input_required fail closed · text only · size cap
+   → output_trust (default UNTRUSTED) → Data redaction → Trust quarantine
+```
+
+An MCP tool is *just a `Tool`* to every other gate, so permission, delegation scope, secret
+egress, taint, risk and approval apply to it unchanged. The gateway only adds what is specific
+to MCP: it never believes a server's metadata (the MCP specification itself says annotations are
+untrusted unless the server is), it treats tool definitions as an injection channel, and it
+detects definitions changing after approval. Details and limits: [MCP_SECURITY.md](MCP_SECURITY.md).
+
 ## 3. Domain model separation
 
 Per the architectural constraint in the original spec, these stay
@@ -160,6 +181,8 @@ ApprovalRequest — ONE specific held action, scoped,
                   never blanket agent authority                      (core/models.py, approval/store.py)
 SecurityDecision— one gate's verdict                                   (core/decisions.py)
 AuditEvent      — durable record of a SecurityDecision                   (audit/events.py)
+McpServerConfig — a server's trust level + tool allow-list   (integrations/mcp/models.py)
+McpToolPolicy   — operator's decision about one tool           (integrations/mcp/models.py)
 DelegationPolicy— WHO an agent may delegate to, how deep    (policy/delegation.py)
 DelegationGrant — signed, scoped, expiring delegated authority  (delegation/grant.py)
 DelegationAuthority — signs/verifies grants, identity directory,
@@ -173,7 +196,8 @@ codebase makes an authorization call.
 
 This covers what the *implemented* gates defend against. It intentionally
 does not claim coverage for Stage-5+ threats (multi-agent privilege
-escalation, MCP server compromise) until those gates exist — see §6 for
+escalation) until those gates exist, and MCP coverage is limited to tools (see §6 and
+MCP_SECURITY.md) — see §6 for
 what's explicitly out of scope today.
 
 | Asset | Threat | Attack path | Control(s) |
@@ -203,6 +227,12 @@ what's explicitly out of scope today.
 | Lingering authority | Delegated authority outlives its purpose | Expired or revoked grant, mid-run included | Checked at run start and before every call; revoking a grant kills all grants derived from it; children never outlive parents |
 | Delegation sprawl | Unbounded or circular chains of delegation | Re-delegation | Depth capped by the root policy and inherited; cycles refused; explicit allow-list, no wildcards |
 | Agent-to-agent injection | A delegate (or delegator) smuggles instructions through task text or output | Task text / delegate output | Both are labelled `agent:<id>` → UNTRUSTED: injection-screened, taint the run, redacted by the Data Gate first |
+| Lying annotations | An MCP server marks a destructive tool read-only | `tools/list` metadata | Annotations ignored unless the server is TRUSTED; operator `McpToolPolicy` always wins; unreviewed tools default to external + irreversible |
+| Unexpected MCP tools | A server exposes tools the operator never reviewed | `tools/list` | Explicit allow-list; unlisted tools never exposed |
+| Tool poisoning | Injection hidden in a tool's description, schema text, enum values or annotations | Tool definition read by the model | Injection detector over all of it; flagged tools rejected; payload never logged |
+| MCP rug pull | A tool's definition changes after it was approved | Rediscovery | Fingerprint pin mismatch disables the tool for every holder, including running agents |
+| MCP tool shadowing | Two servers (or a server and a built-in) expose the same name | Registration | `<server>__<tool>` namespace; strict server-id and tool-name patterns |
+| Hostile MCP arguments or results | Planner-supplied arguments reach third-party code; server returns errors, extra-input requests or non-text | `tools/call` | Schema validation first; `isError`/`input_required` fail closed; non-text omitted; output capped and untrusted |
 | Agent id takeover | A second agent registers under an existing agent's id | `DelegationAuthority.register` | Re-registering an id with a different identity raises |
 
 ## 5. Roadmap (stages, from the original spec)
@@ -219,8 +249,8 @@ what's explicitly out of scope today.
   (deterministic scoring), and a real human-approval flow (`Approver`
   protocol, `ApprovalStore`, fail-closed `DenyAllApprover` default).
   `secure_memory` (durable, cross-run memory) is not built — see §6.
-- **Stage 5 — Ecosystem** — Partly implemented: multi-agent delegation (§2c). Not yet built:
-  MCP integration and LangGraph/CrewAI/other framework adapters.
+- **Stage 5 — Ecosystem** — Mostly implemented: multi-agent delegation (§2c) and MCP tools (§2d).
+  Not yet built: LangGraph/CrewAI/other framework adapters and LLM-provider adapters.
 - **Stage 6 — Security testing**: adversarial test library, red-team
   mode (`8gates redteam`), regression suite.
 - **Stage 7 — Developer platform**: real CLI (`init`, `validate`,
@@ -279,8 +309,12 @@ what's explicitly out of scope today.
   or machines. Anyone holding the `DelegationAuthority` object can mint grants. What a
   delegate does *inside* the granted permissions is governed only by the other gates.
   The delegate's trust level comes from its registration, which your application sets.
-- No `secure_memory` (durable, cross-run memory), no MCP support, no framework
-  adapters yet.
+- **MCP limits.** Tools only (not resources, prompts, sampling or elicitation). A malicious
+  server that keeps its definition unchanged is not detected. Pinning is trust-on-first-use
+  unless you load pins. Argument validation enforces only a subset of JSON Schema. Transport
+  and OAuth security belong to your MCP client. The gateway does not subscribe to
+  tool-list-changed notifications; re-run `discover()`.
+- No `secure_memory` (durable, cross-run memory) and no framework adapters yet.
 - The audit log is in-memory and not tamper-evident.
 - The CLI is a placeholder that only prints what's implemented.
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0 — MCP security, release automation
+
+**Added**
+- `McpGateway`: puts MCP servers behind the gates. Tools are exposed only if the operator
+  allow-lists them, namespaced as `<server>__<tool>` with permission `mcp.<server>.<tool>`.
+  Unreviewed tools default to external/irreversible, so the Risk Gate holds them for approval.
+  Server annotations are believed only for a TRUSTED server; an explicit `McpToolPolicy` wins.
+- Tool-poisoning screen over everything the model would read in a tool definition.
+- Definition pinning (`export_pins` / `load_pins` / `set_pin`): a changed definition disables
+  the tool, including for agents already holding it (rug-pull defense).
+- Argument validation against the tool's `inputSchema` (documented subset of JSON Schema).
+- Fail-closed result handling: `isError`, `input_required`, non-text content, output size cap.
+- `SecureAgent.register_tool()`, `FakeMcpServer` for tests, `examples/mcp_demo.py`, `MCP_SECURITY.md`.
+- `.github/workflows/release.yml`: pushing a `vX.Y.Z` tag runs all checks, builds, and publishes
+  a GitHub release using the matching section of this file as its notes.
+
 ## 0.4.0 — Multi-agent delegation, and two security fixes to Stage 4
 
 **Added**

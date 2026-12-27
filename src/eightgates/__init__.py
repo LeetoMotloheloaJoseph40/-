@@ -38,6 +38,14 @@ from eightgates.gates.intent import IntentGate
 from eightgates.gates.risk import RiskGate
 from eightgates.gates.trust import TrustGate
 from eightgates.identity.registry import IdentityRegistry
+from eightgates.integrations.mcp import (
+    DiscoveryReport,
+    McpClient,
+    McpGateway,
+    McpServerConfig,
+    McpToolError,
+    McpToolPolicy,
+)
 from eightgates.policy.delegation import DelegationPolicy
 from eightgates.policy.intent import IntentPolicy, IntentSpec
 from eightgates.policy.policy import Policy, PolicyEngine
@@ -63,11 +71,17 @@ __all__ = [
     "DelegationGrant",
     "DelegationPolicy",
     "DelegationResult",
+    "DiscoveryReport",
     "GateDenied",
     "IdentityRegistry",
     "IntentGate",
     "IntentPolicy",
     "IntentSpec",
+    "McpClient",
+    "McpGateway",
+    "McpServerConfig",
+    "McpToolError",
+    "McpToolPolicy",
     "Permission",
     "Planner",
     "Policy",
@@ -95,4 +109,4 @@ __all__ = [
     "secure_tool",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
